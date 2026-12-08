@@ -42,9 +42,18 @@ class Station:
         self._permit_seq = 0
         self._case_seq = 0
         self._proposal_seq = 0
+        # 失效边界：每张单的续约/改约与挂起令的生效日。重放时先把全部边界事件
+        # 收集到此，再按生效日重放，使晚到但生效日更早的边界能冻结更早的动作。
+        self._renewals: dict[str, list[dict]] = {}
+        self._suspensions: dict[str, list[dict]] = {}
+        self._renewal_permits: dict[str, PortablePermit] = {}
 
     # ====================================================== 哈希链事件
     def _emit(self, etype: str, on: date, payload: dict) -> dict:
+        if getattr(self, "_replay_mode", False):
+            # 重放时不再重新生成事件：调用方会逐条回填日志中的原始事件，
+            # 以原始载荷（而不是当前代码的载荷形状）重建哈希链。
+            return {}
         prev = self.journal[-1]["entry_hash"] if self.journal else _GENESIS
         seq = len(self.journal) + 1
         body = {"seq": seq, "type": etype, "on": on.isoformat(),
@@ -102,12 +111,79 @@ class Station:
         return out
 
     # ====================================================== 3. 分批送往只读库
-    def dispatch(self, order_id: str, store_id: str, on: date) -> StoreLogEntry | Refusal:
-        order = self.orders[order_id]
+    # ---------------------------------------------------------- 失效边界查询
+    def renewal_boundary(self, order_id: str) -> Optional[dict]:
+        """该对象最近一次登记续约/改约；只认生效日晚于原许可签发日者。"""
+        permit = self.permits.get(order_id)
+        if permit is None:
+            return None
+        boundaries = self._renewals.get(order_id, [])
+        effective = [b for b in boundaries
+                     if date.fromisoformat(b["effective_on"]) > permit.issued_on]
+        if not effective:
+            return None
+        return max(effective, key=lambda b: b["effective_on"])
+
+    def suspension_boundary(self, order_id: str) -> Optional[dict]:
+        """该对象最早的挂起令（未解除即阻断擦除）。"""
+        boundaries = self._suspensions.get(order_id, [])
+        return min(boundaries, key=lambda b: b["effective_on"]) if boundaries else None
+
+    def _boundary_invalid(self, boundary: dict, on: date) -> bool:
+        """边界证据必须在其生效日当日或之后才可被用作依据。"""
+        return on < date.fromisoformat(boundary["effective_on"])
+
+    def permit_for(self, order_id: str, on: date) -> tuple[PortablePermit, Optional[str]]:
+        """返回在 `on` 当天有效可用的许可，以及（若存在）阻断其生效的挂起边界。
+
+        - 未解除的挂起令：即便有续约，也回退到原许可，且调用方必须停手；
+        - 已登记且在其生效日之后才具备依据的续约：切换到续约许可；
+        - 续约生效日早于原许可签发日：不生效，仍用原许可。
+        """
         permit = self.permits[order_id]
+        suspend = self.suspension_boundary(order_id)
+        if suspend is not None and not self._boundary_invalid(suspend, on):
+            return permit, suspend
+        renewal = self.renewal_boundary(order_id)
+        if renewal is not None and not self._boundary_invalid(renewal, on):
+            renewal_permit = self._renewal_permits.get(
+                f"{order_id}#{renewal['permit_id']}")
+            if renewal_permit is not None:
+                return renewal_permit, None
+        return permit, None
+
+    def dispatch(self, order_id: str, store_id: str, on: date) -> StoreLogEntry | Refusal:
+        if order_id not in self.permits:
+            # 该对象尚无任何许可（例如日志里先有派送入库、后才有续约登记）：
+            # 没有可执行凭据就不得自行入库/擦除。
+            self._emit("dispatch-requested", on,
+                       {"order_id": order_id, "store_id": store_id})
+            return self.stores[store_id].refuse_only(
+                on, order_id,
+                "对象尚无有效许可（可能续约许可尚未在日志中登记），禁止入库/擦除",
+                "amendment")
+        permit, suspend = self.permit_for(order_id, on)
+        order = self.orders[order_id]
         self._emit("dispatch-requested", on,
                    {"order_id": order_id, "store_id": store_id})
-        result = self.stores[store_id].receive(on, order_id, order.seal,
+        if suspend is not None:
+            # 挂起令有效：动作冻结、返回人工确认，绝不入库/擦除。
+            # 即使本对象已登记续约，也未解除的挂起令优先阻断。
+            self._case_seq += 1
+            case = RatificationCase(
+                f"RC-{self._case_seq:04d}", order_id, on,
+                f"挂起令仍有效，动作冻结：{suspend['suspension_id']}",
+                permit.evidence_id, "open", None)
+            self.cases[case.case_id] = case
+            self._emit("ratification-opened", on, {
+                "case_id": case.case_id, "order_id": order_id,
+                "evidence_id": permit.evidence_id, "trigger": case.trigger})
+            return self.stores[store_id].refuse_only(
+                on, order_id,
+                f"挂起令 {suspend['suspension_id']} 有效，擦除/入库冻结，须人工确认",
+                "amendment")
+        # 许可自身绑定签章；续约覆盖时以续约许可的签章为准，避免跨单复用校验误伤。
+        result = self.stores[store_id].receive(on, order_id, permit.order_seal,
                                                permit, self.station_key)
         if isinstance(result, StoreLogEntry):
             return result
@@ -154,11 +230,27 @@ class Station:
     # ====================================================== 5. 离线处置
     def offline_dispose(self, order_id: str, store_id: str,
                         on: date) -> StoreLogEntry | Refusal:
+        permit, suspend = self.permit_for(order_id, on)
         order = self.orders[order_id]
-        permit = self.permits[order_id]
         self._emit("offline-dispose-attempted", on,
                    {"order_id": order_id, "store_id": store_id})
-        return self.stores[store_id].dispose(on, order_id, order.seal,
+        if suspend is not None:
+            # 挂起令有效：只拒绝、返回人工确认，绝不触发擦除
+            refuse = self.stores[store_id].refuse_only(
+                on, order_id,
+                f"挂起令 {suspend['suspension_id']} 有效，禁止擦除，须人工确认解除",
+                "amendment")
+            self._case_seq += 1
+            case = RatificationCase(
+                f"RC-{self._case_seq:04d}", order_id, on,
+                f"挂起令阻断擦除：{suspend['suspension_id']}",
+                permit.evidence_id, "open", None)
+            self.cases[case.case_id] = case
+            self._emit("ratification-opened", on, {
+                "case_id": case.case_id, "order_id": order_id,
+                "evidence_id": permit.evidence_id, "trigger": case.trigger})
+            return refuse
+        return self.stores[store_id].dispose(on, order_id, permit.order_seal,
                                              permit, self.station_key)
 
     # ====================================================== 6. 客户追认
@@ -219,16 +311,87 @@ class Station:
 
     # ====================================================== 7. 普通入口续约（带生效日）
     def intake_renewal(self, renewal: CustodyOrder, as_of: date) -> PortablePermit:
-        """普通入口受理续约单：新版字典、显式生效日/到期日，走正常签出。"""
+        """普通入口受理续约单：新版字典、显式生效日/到期日，走正常签出。
+
+        续约按「对象身份」归属：单据号与已登记对象一致时，续约许可并入该对象的
+        保管台（覆盖后续入库/处置的许可），而不是另开一个孤立对象。生效日由单据
+        签发日表达，`as_of` 只是受理日；两者都会写入事件日志，重放据此还原。
+        """
         self.orders[renewal.order_id] = renewal
-        self._emit("renewal-intaken", as_of, {"order_id": renewal.order_id})
+        self._emit("renewal-intaken", as_of, {
+            "order_id": renewal.order_id,
+            "effective_on": renewal.issued_on.isoformat(),
+            "order_seal": renewal.seal,
+            "interpreter_version": renewal.interpreter_version,
+            "contract_id": renewal.contract_id,
+            "contract_version": renewal.contract_version,
+            "start_trigger": renewal.start_trigger,
+            "term_days": renewal.term_days,
+            "until_date": renewal.until_date.isoformat() if renewal.until_date else None,
+            "text": renewal.text,
+        })
         self._permit_seq += 1
         permit, evidence = sign_out(
             self.station_key, renewal, self.contracts,
             self.handovers, as_of, self._permit_seq)
-        self.permits[renewal.order_id] = permit
+        # 续约许可绑定续约单本身的签章，单独存放；仅当该对象此前无许可时才
+        # 作为其基准许可，避免把已签出原许可的签发日与签章覆盖掉。
+        self._renewal_permits[f"{renewal.order_id}#{permit.permit_id}"] = permit
+        self.permits.setdefault(renewal.order_id, permit)
         self.evidence[evidence.evidence_id] = evidence
+        self._renewals.setdefault(renewal.order_id, []).append({
+            "renewal_id": f"RN-{self._permit_seq:04d}",
+            "order_id": renewal.order_id,
+            "effective_on": renewal.issued_on.isoformat(),
+            "permit_id": permit.permit_id,
+            "as_of": as_of.isoformat(),
+        })
         return permit
+
+    # ====================================================== 8. 保管台：连续义务凭据
+    def obligation_ledger(self, order_id: str) -> dict:
+        """该对象最新有效期限、已登记续约、仍需人工确认的停办事项。"""
+        permit = self.permits.get(order_id)
+        if permit is None:
+            return {"order_id": order_id, "found": False}
+        renewal = self.renewal_boundary(order_id)
+        suspend = self.suspension_boundary(order_id)
+        granting = permit
+        if renewal is not None:
+            granting = self._renewal_permits.get(
+                f"{order_id}#{renewal['permit_id']}", permit)
+        granted_until = ReceivingStore.granted_until(granting)
+        return {
+            "order_id": order_id,
+            "found": True,
+            "permit_id": permit.permit_id,
+            "bound_until": ReceivingStore.granted_until(permit),
+            "latest_effective_until": granted_until,
+            "renewals": list(self._renewals.get(order_id, [])),
+            "suspension": suspend,
+            "manual_confirmations": [
+                {"case_id": c.case_id, "trigger": c.trigger, "status": c.status}
+                for c in sorted(self.cases.values(), key=lambda c: c.case_id)
+                if c.order_id == order_id and c.status == "open"],
+            "ratification_needed": permit.ratification_required,
+            "dropped_automation": list(permit.dropped_automation),
+        }
+
+    def add_suspension(self, order_id: str, suspension_id: str,
+                       issued_on: date, effective_on: date, reason: str,
+                       store_id: Optional[str] = None) -> dict:
+        """登记一个独立挂起令。未解除的挂起令阻断擦除，直到人工确认。"""
+        record = {
+            "suspension_id": suspension_id,
+            "order_id": order_id,
+            "issued_on": issued_on.isoformat(),
+            "effective_on": effective_on.isoformat(),
+            "reason": reason,
+            "store_id": store_id,
+        }
+        self._suspensions.setdefault(order_id, []).append(record)
+        self._emit("suspension-issued", issued_on, record)
+        return record
 
     # ====================================================== 审计与报告
     def audit_stores(self) -> dict:
@@ -281,40 +444,65 @@ class Station:
 
     @classmethod
     def replay(cls, path: str,
-               order_factory, contract_factory) -> "Station":
-        """从事件日志重建全站。两个 factory 负责按 id 还原不可变单据/合同。"""
+               order_factory, contract_factory,
+               renewal_factory=None) -> "Station":
+        """从事件日志重建全站。两个 factory 负责按 id 还原不可变单据/合同。
+
+        重放严格按日志顺序逐条应用，保证根哈希与现场一致。边界事件（续约、
+        挂起）从其生效日起才可作为依据、且只对日志中位于其之后（或当日）的
+        动作生效：已经记录的擦除是既成事实，不能被后到的凭据追溯改写，也不
+        会因此产生第二次写操作。晚到但希望影响后续执行的边界，必须在执行该
+        动作之前先登记进日志。
+        """
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
         horizons = {k: (date.fromisoformat(v) if v else None)
                     for k, v in saved["store_horizons"].items()}
         s = cls(saved["station_key"], horizons)
+        s._replay_mode = True
         for ev in saved["journal"]:
             etype, on, payload = ev["type"], date.fromisoformat(ev["on"]), ev["payload"]
-            if etype == "contract-registered":
-                s.register_contract(contract_factory(payload))
-            elif etype == "handovers-registered":
-                hs = [Handover(h["handover_id"], date.fromisoformat(h["on"]), h["kind"],
-                               h["from_party"], h["to_party"])
-                      for h in payload["handovers"]]
-                s.register_handovers(payload["order_id"], hs, on)
-            elif etype == "interpreter-retired":
-                order = order_factory(payload["order_id"])
-                s.retire_interpreter([order], date.fromisoformat(payload["as_of"]))
-            elif etype == "dispatch-requested":
-                s.dispatch(payload["order_id"], payload["store_id"], on)
-            elif etype == "transfer-injected":
-                h = payload["handover"]
-                s.simulate_transfer(
-                    payload["order_id"], payload["store_id"], on,
-                    h["from_party"], h["to_party"])
-            elif etype == "offline-dispose-attempted":
-                s.offline_dispose(payload["order_id"], payload["store_id"], on)
-            elif etype == "ratification-decided":
-                s.ratify(payload["case_id"], on, payload["decision"])
-            elif etype == "renewal-intaken":
-                s.intake_renewal(order_factory(payload["order_id"]), as_of=on)
-            elif etype == "proposal-issued" or etype == "ratification-opened":
-                continue  # 派生事件，已由上游处理重建
-            else:
-                raise ValueError(f"未知事件类型：{etype}")
+            s._replay_event(etype, on, payload, order_factory, contract_factory,
+                            renewal_factory)
+        s._replay_mode = False
+        # 事件溯源：日志按原样回填，根哈希与落盘时逐条一致，与当前代码的
+        # 载荷形状无关（旧日志也能重放到它自己的根哈希）。
+        s.journal = list(saved["journal"])
         return s
+
+    def _replay_event(self, etype: str, on: date, payload: dict,
+                      order_factory, contract_factory, renewal_factory=None):
+        """单条事件的确定性应用；与 save_journal 的事件形状一一对应。"""
+        if etype == "contract-registered":
+            self.register_contract(contract_factory(payload))
+        elif etype == "handovers-registered":
+            hs = [Handover(h["handover_id"], date.fromisoformat(h["on"]), h["kind"],
+                           h["from_party"], h["to_party"])
+                  for h in payload["handovers"]]
+            self.register_handovers(payload["order_id"], hs, on)
+        elif etype == "interpreter-retired":
+            order = order_factory(payload["order_id"])
+            self.retire_interpreter([order], date.fromisoformat(payload["as_of"]))
+        elif etype == "dispatch-requested":
+            self.dispatch(payload["order_id"], payload["store_id"], on)
+        elif etype == "transfer-injected":
+            h = payload["handover"]
+            self.simulate_transfer(
+                payload["order_id"], payload["store_id"], on,
+                h["from_party"], h["to_party"])
+        elif etype == "offline-dispose-attempted":
+            self.offline_dispose(payload["order_id"], payload["store_id"], on)
+        elif etype == "ratification-decided":
+            self.ratify(payload["case_id"], on, payload["decision"])
+        elif etype == "renewal-intaken":
+            if renewal_factory is not None:
+                renewal = renewal_factory(payload)
+            else:
+                renewal = order_factory(payload["order_id"])
+            self.intake_renewal(renewal, as_of=on)
+        elif etype == "suspension-issued":
+            self._suspensions.setdefault(payload["order_id"], []).append(payload)
+        elif etype == "proposal-issued" or etype == "ratification-opened":
+            return  # 派生事件，已由上游处理重建
+        else:
+            raise ValueError(f"未知事件类型：{etype}")

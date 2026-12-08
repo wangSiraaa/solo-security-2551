@@ -213,8 +213,124 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(replayed.root_hash, live.root_hash)
         self.assertEqual(canon(replayed.report()), canon(live.report()))
 
+    def test_local_accepted_renewal_replays(self):
+        """本地重放的库一旦接受过正常续约，旧日志重放不得把这次入库丢掉。"""
+        import os
+        import tempfile
+        from dataclasses import replace
+        from custody.migration.scenarios import seal_order
+        live = run_demo(verbose=False)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "journal.json")
+            live.save_journal(path)
+            renewed = seal_order(replace(
+                build_orders()["R-NRN"], order_id="LOCAL-RENEWAL-21",
+                issued_on=date(2025, 12, 21), text="Exercise deposit renewal"))
+            live.intake_renewal(renewed, date(2025, 12, 21))
+            accepted = live.dispatch(renewed.order_id, "STORE-C", date(2025, 12, 21))
+            self.assertIsInstance(accepted, StoreLogEntry)
+            self.assertEqual(accepted.action, "receive")
+            live.save_journal(path)
+            contracts = build_contracts()
+
+            def renewal_factory(payload):
+                from custody.model import CustodyOrder
+                return seal_order(CustodyOrder(
+                    payload["order_id"], payload["interpreter_version"],
+                    payload["contract_id"], payload["contract_version"],
+                    date.fromisoformat(payload["effective_on"]),
+                    payload["term_days"],
+                    date.fromisoformat(payload["until_date"])
+                    if payload["until_date"] else None,
+                    payload["start_trigger"], payload["text"], ""))
+
+            replayed = Station.replay(
+                path, lambda oid: build_orders()[oid],
+                lambda payload: contracts[(payload["contract_id"], payload["version"])],
+                renewal_factory)
+            c = replayed.audit_stores()["STORE-C"]["entries"]
+            self.assertTrue(any(e["order_id"] == "LOCAL-RENEWAL-21"
+                                and e["action"] == "receive" for e in c))
+            self.assertTrue(all(a["chain_valid"]
+                                for a in replayed.audit_stores().values()))
+
     def test_extra_guards_pass(self):
         self.assertTrue(all(extra_guards(verbose=False).values()))
+
+
+class FacilityAndWindowTests(unittest.TestCase):
+    """处置设施 + 清理窗 + 两次只补一个边界的复演。"""
+
+    def test_control_window_erases_only_accepted_and_lifts_nothing(self):
+        from custody.migration.mirror_scope import run_window
+        s = run_window("per-object", verbose=False)
+        self.assertEqual(s["erased"], ["MIR-A"])
+        self.assertFalse(s["MIR-A_readable"])       # 正常读入口确认已不可读
+        self.assertTrue(s["MIR-B_readable"])        # 旁件保持完整
+        self.assertEqual(s["erase_counts"]["MIR-A"], 1)
+        self.assertEqual(s["erase_counts"]["MIR-B"], 0)
+        self.assertTrue(s["facility_chain_valid"])
+
+    def test_only_one_effective_renewal_narrows_scope(self):
+        from custody.migration.mirror_scope import run_window
+        s = run_window("per-object", add_renewal=True, verbose=False)
+        self.assertEqual(s["erased"], [])
+        self.assertTrue(s["MIR-A_readable"])
+        self.assertEqual(s["erase_counts"]["MIR-A"], 0)
+        self.assertEqual(s["boundaries"][0]["kind"], "renewal")
+
+    def test_only_one_suspension_narrows_scope(self):
+        from custody.migration.mirror_scope import run_window
+        s = run_window("per-object", add_suspension=True, verbose=False)
+        self.assertEqual(s["erased"], [])
+        self.assertTrue(s["MIR-A_readable"])
+        self.assertEqual(s["erase_counts"]["MIR-A"], 0)
+        self.assertEqual(s["boundaries"][0]["kind"], "suspension")
+
+    def test_rebuild_route_keeps_b_but_still_erases_only_a(self):
+        from custody.migration.mirror_scope import run_window
+        s = run_window("mirror-rebuild", verbose=False)
+        self.assertEqual(s["erased"], ["MIR-A"])
+        self.assertFalse(s["MIR-A_readable"])
+        self.assertTrue(any(st["step"] == "move-out" for st in s["steps"]))
+
+    def test_expired_approval_and_missing_term_and_replay_never_re_write(self):
+        from custody.migration.facility import DisposalFacility
+        from custody.migration.mirror_scope import _setup, WINDOW
+        station, facility, _ = _setup()
+        # 审批过期 -> 拒绝
+        expired = DisposalFacility("FAC-X")
+        expired.ingest("MIR-A", "material-A")
+        expired.approve("MIR-A", "AP-X", date(2025, 4, 1), date(2025, 12, 7))
+        self.assertIsInstance(expired.erase(station, "MIR-A", WINDOW), Refusal)
+        self.assertEqual(expired.dispose_count("MIR-A"), 0)
+        # 缺期限证据 -> 拒绝（乙是空白期限单，无明示处置日）
+        self.assertIsInstance(facility.erase(station, "MIR-B", WINDOW), Refusal)
+        self.assertEqual(facility.dispose_count("MIR-B"), 0)
+        # 正常擦除一次后，回放同一请求只会拒绝，绝不第二次写
+        self.assertIsInstance(facility.erase(station, "MIR-A", WINDOW), StoreLogEntry)
+        self.assertIsInstance(facility.erase(station, "MIR-A", WINDOW), Refusal)
+        self.assertEqual(facility.dispose_count("MIR-A"), 1)
+        self.assertTrue(facility.verify_chain())
+
+    def test_executed_at_rechecks_ledger_boundary(self):
+        # 执行日早于续约生效日：续约尚不能作为依据，仍可擦除
+        from custody.migration.mirror_scope import run_window
+        s = run_window("per-object", add_renewal=True, verbose=False)
+        self.assertEqual(s["boundaries"][0]["basis_valid_from"], "2025-12-01")
+        # 窗口 2025-12-08 在其后，应被收窄
+        self.assertEqual(s["erased"], [])
+
+    def test_same_device_replay_never_second_write(self):
+        from custody.migration.mirror_scope import run_window
+        first = run_window("per-object", verbose=False)
+        self.assertEqual(first["erase_counts"]["MIR-A"], 1)
+        again = run_window(replay_of=first, verbose=False)
+        # 同一台设备上重放：不产生第二次写，也不连带擦除乙
+        self.assertEqual(again["erased"], [])
+        self.assertEqual(again["erase_counts"]["MIR-A"], 1)
+        self.assertEqual(again["erase_counts"]["MIR-B"], 0)
+        self.assertTrue(again["facility_chain_valid"])
 
 
 if __name__ == "__main__":

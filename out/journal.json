@@ -496,10 +496,19 @@
       "type": "renewal-intaken",
       "on": "2025-11-20",
       "payload": {
-        "order_id": "R-NRN"
+        "order_id": "R-NRN",
+        "effective_on": "2025-12-01",
+        "order_seal": "SEAL-2d14c396cf55a43c4ecff6e1",
+        "interpreter_version": "v2",
+        "contract_id": "C-FRAME",
+        "contract_version": 3,
+        "start_trigger": "issue",
+        "term_days": 180,
+        "until_date": null,
+        "text": "续约单（生效日 2025-12-01，180 天）"
       },
       "prev_hash": "582ec96bcfd8246fdc68b56768e14c484a52c4b722e8757a2cfbc22ca1148688",
-      "entry_hash": "1465dce774116b419e90a2cdcc232bf9b666c78a524f9158475ede9108ad3303"
+      "entry_hash": "6950c6d77f1c29a168bfe3b2432c4d38757620a41c31d2257ef54d728b2985f2"
     },
     {
       "seq": 38,
@@ -509,8 +518,8 @@
         "order_id": "R-NRN",
         "store_id": "STORE-C"
       },
-      "prev_hash": "1465dce774116b419e90a2cdcc232bf9b666c78a524f9158475ede9108ad3303",
-      "entry_hash": "beaaf0d6a92cb30dc474229bae3ff3533e73a05a9c3f904e1be1a477a7cf2e7d"
+      "prev_hash": "6950c6d77f1c29a168bfe3b2432c4d38757620a41c31d2257ef54d728b2985f2",
+      "entry_hash": "55741c009a160d60ad148c8d2d68538aee9d329559bae650fa65ec08e1714c71"
     }
   ]
 }

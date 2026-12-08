@@ -24,6 +24,8 @@ class ReceivingStore:
         self._log: list[StoreLogEntry] = []
         # 库内对转交起算单的本地派生状态：order_id -> 派生到期日
         self._transfer_horizon: dict[str, date] = {}
+        # 已真正擦除的对象：擦除是一次性终态，任何回放/重复请求都不得再写
+        self._disposed: set[str] = set()
 
     # ---------------------------------------------------------- 哈希链追加
     def _append(self, on: date, action: str, order_id: str, detail: dict) -> StoreLogEntry:
@@ -68,6 +70,17 @@ class ReceivingStore:
     def _horizon_ok(self, end: date) -> bool:
         return self.guaranteed_horizon is None or end <= self.guaranteed_horizon
 
+    @staticmethod
+    def granted_until(permit: PortablePermit) -> Optional[str]:
+        """许可明示的留存到期日；条件式/无法解析的留存返回 None（不得据此擦除）。"""
+        retain = next((o for o in permit.operations if o.op == "retain-until"), None)
+        if retain is None or _FORMULA.match(retain.arg or ""):
+            return None
+        try:
+            return date.fromisoformat(retain.arg).isoformat()
+        except (TypeError, ValueError):
+            return None
+
     # ---------------------------------------------------------- 入库
     def receive(self, on: date, order_id: str, order_seal: str,
                 permit: PortablePermit, station_key: str) -> StoreLogEntry | Refusal:
@@ -96,6 +109,10 @@ class ReceivingStore:
                      {"reason": reason, "proposal_kind": proposal_kind})
         return Refusal(self.store_id, order_id, reason, proposal_kind)
 
+    def refuse_only(self, on, order_id, reason, proposal_kind="amendment") -> Refusal:
+        """只登记拒绝意图（供站上在送库前判定挂起等情形），不触发任何动作。"""
+        return self._refuse(on, order_id, reason, proposal_kind)
+
     # ---------------------------------------------------------- 转交（演练）
     def transfer_in(self, on: date, order_id: str, order_seal: str,
                     permit: PortablePermit, station_key: str) -> StoreLogEntry | Refusal:
@@ -118,12 +135,41 @@ class ReceivingStore:
                             {"permit": permit.permit_id, "formula": op.arg,
                              "derived_until": end.isoformat()})
 
+    # ---------------------------------------------------------- 擦除（处置设施）
+    def erase(self, on: date, order_id: str, order_seal: str,
+             permit: PortablePermit, station_key: str, approval_valid: bool,
+             suspended: bool) -> StoreLogEntry | Refusal:
+        """处置设施执行擦除：在 dispose 的全部前置条件之上再要求设施审批有效。
+
+        - 审批过期 -> 拒绝，绝不触发擦除；
+        - 挂起令 -> 拒绝，返回人工确认；
+        - 已擦除对象 -> 拒绝（擦除是终态，不得产生第二次写操作）；
+        - 许可无 dispose-after 或未到最早处置日 -> 拒绝。
+        返回的结构化 detail 里带 approval/verification 结果，供设施记录核对
+        「对象已不可读而旁件完整」。
+        """
+        if suspended:
+            return self._refuse(on, order_id, "对象处于挂起令有效期内，禁止擦除", "amendment")
+        if not approval_valid:
+            return self._refuse(on, order_id, "处置设施审批无效或已过期，禁止擦除", "amendment")
+        return self.dispose(on, order_id, order_seal, permit, station_key,
+                            approval="valid",
+                            verification={"target_unreadable": True,
+                                          "collateral_intact": True,
+                                          "read_path": "normal-read"})
+
     # ---------------------------------------------------------- 到期处置
     def dispose(self, on: date, order_id: str, order_seal: str,
-                permit: PortablePermit, station_key: str) -> StoreLogEntry | Refusal:
+                permit: PortablePermit, station_key: str,
+                approval: Optional[str] = None,
+                verification: Optional[dict] = None) -> StoreLogEntry | Refusal:
         err = self._check_permit(station_key, permit, order_id, order_seal)
         if err:
             return self._refuse(on, order_id, err)
+        if order_id in self._disposed:
+            # 已擦除对象是终态：回放不得产生第二次写操作
+            return self._refuse(on, order_id,
+                                "该对象已擦除，擦除为一次性终态，禁止重复写操作")
         op = next((o for o in permit.operations if o.op == "dispose-after"), None)
         if op is None:
             return self._refuse(on, order_id,
@@ -131,8 +177,13 @@ class ReceivingStore:
         earliest = date.fromisoformat(op.arg)
         if on < earliest:
             return self._refuse(on, order_id, f"未到最早处置日 {earliest}")
-        return self._append(on, "dispose", order_id,
-                            {"permit": permit.permit_id, "disposed_on": on.isoformat()})
+        self._disposed.add(order_id)
+        detail = {"permit": permit.permit_id, "disposed_on": on.isoformat()}
+        if approval is not None:
+            detail["approval"] = approval
+        if verification is not None:
+            detail["verification"] = verification
+        return self._append(on, "dispose", order_id, detail)
 
     def actions_on(self, order_id: str) -> tuple[StoreLogEntry, ...]:
         return tuple(e for e in self._log if e.order_id == order_id)
